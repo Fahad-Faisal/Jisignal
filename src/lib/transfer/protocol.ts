@@ -10,6 +10,7 @@ export type ControlMessage =
       lastModified: number;
       chunkSize: number;
       totalChunks: number;
+      dtlsTurbo?: boolean;
     }
   | {
       kind: "TRANSFER_ACCEPT";

@@ -24,6 +24,14 @@ export function PacketTelemetryCard({
 
   const segments = 32;
   const activeTotal = activeTransfer?.totalChunks ?? 0;
+  const chunkKb = Math.round((activeTransfer?.chunkSize ?? 240 * 1024) / 1024);
+  const cryptoLabel = activeTransfer?.dtlsTurbo ? "DTLS Turbo" : "AES-256-GCM";
+  const storageLabel =
+    activeTransfer?.storageEngine === "opfs"
+      ? "OPFS Worker"
+      : activeTransfer?.storageEngine === "idb"
+        ? "IndexedDB"
+        : "4x SCTP Lanes";
 
   return (
     <section className="rounded-2xl border border-slate-800/90 bg-slate-900/70 p-4 backdrop-blur">
@@ -31,12 +39,12 @@ export function PacketTelemetryCard({
         <div className="flex items-center gap-2">
           <Activity className="h-4 w-4 text-cyan-400" />
           <h3 className="text-sm font-semibold text-slate-100">
-            Packet Stream & Integrity
+            Packet Stream & Pipeline Telemetry
           </h3>
         </div>
         <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] text-emerald-300">
           <ShieldCheck className="h-3 w-3" />
-          LANP v1 • AES-256-GCM • CRC-32
+          LANP v1 • {chunkKb} KB/pkt • {cryptoLabel} • {storageLabel}
         </span>
       </div>
 

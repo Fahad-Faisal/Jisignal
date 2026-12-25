@@ -1,8 +1,10 @@
 export const PACKET_MAGIC = 0x4c414e50; // "LANP"
 export const PACKET_VERSION = 1;
 export const PACKET_HEADER_SIZE = 24;
-export const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KB per packet
+export const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KB conservative fallback
+export const HIGH_THROUGHPUT_CHUNK_SIZE = 240 * 1024; // 240 KB fits 256 KB SCTP limit w/ header + GCM overhead
 export const PACKET_FLAG_ENCRYPTED = 0x0001;
+export const PACKET_FLAG_SKIP_CRC = 0x0002;
 
 export function buildPacketAad(
   transferId: string,
@@ -87,7 +89,8 @@ export function encodePacket({
   const buffer = new ArrayBuffer(PACKET_HEADER_SIZE + payload.byteLength);
   const view = new DataView(buffer);
   const [h1, h2] = hashTransferTag(transferId);
-  const crc = computeCrc32(payload);
+  const skipCrc = (flags & PACKET_FLAG_SKIP_CRC) !== 0;
+  const crc = skipCrc ? 0 : computeCrc32(payload);
 
   view.setUint32(0, PACKET_MAGIC, false);
   view.setUint8(4, PACKET_VERSION);
@@ -135,7 +138,8 @@ export function decodePacket(buffer: ArrayBuffer): DecodedPacket | null {
   const expectedCrc = view.getUint32(20, false);
 
   const payload = new Uint8Array(buffer, PACKET_HEADER_SIZE);
-  const actualCrc = computeCrc32(payload);
+  const skipCrc = (flags & PACKET_FLAG_SKIP_CRC) !== 0;
+  const crcValid = skipCrc ? true : computeCrc32(payload) === expectedCrc;
 
   return {
     version,
@@ -145,7 +149,7 @@ export function decodePacket(buffer: ArrayBuffer): DecodedPacket | null {
     chunkIndex,
     crc32: expectedCrc,
     payload,
-    crcValid: actualCrc === expectedCrc,
+    crcValid,
   };
 }
 

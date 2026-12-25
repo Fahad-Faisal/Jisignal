@@ -24,6 +24,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
 import { IncomingConnectionModal } from "@/components/IncomingConnectionModal";
 import { IncomingOfferModal } from "@/components/IncomingOfferModal";
@@ -116,6 +117,8 @@ export function LanShareApp() {
     packetFeed,
     autoAccept,
     setAutoAccept,
+    turboDtlsOnly,
+    setTurboDtlsOnly,
     signalingError,
     noticeMessage,
     clearNotice,
@@ -281,6 +284,25 @@ export function LanShareApp() {
                 className="h-3.5 w-3.5 accent-cyan-400"
               />
               <span>Auto-accept files</span>
+            </label>
+
+            {/* Optional DTLS-Only Turbo Toggle */}
+            <label
+              className={`flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs transition ${
+                turboDtlsOnly
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                  : "border-slate-800 bg-slate-950/70 text-slate-300"
+              }`}
+              title="Optional: Use WebRTC DTLS encryption only (skips extra AES-256-GCM layer) for max throughput on older phones over trusted home Wi-Fi"
+            >
+              <input
+                type="checkbox"
+                checked={turboDtlsOnly}
+                onChange={(e) => setTurboDtlsOnly(e.target.checked)}
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+              <Zap className="h-3.5 w-3.5 text-amber-400" />
+              <span>DTLS Turbo</span>
             </label>
           </div>
         </header>
@@ -488,14 +510,28 @@ export function LanShareApp() {
                         </div>
 
                         {peer.e2eeFingerprint && isConnected && (
-                          <div className="mt-2 flex items-center justify-between rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[11px]">
-                            <span className="flex items-center gap-1 text-emerald-300">
-                              <Shield className="h-3 w-3" />
-                              AES-256-GCM Code
-                            </span>
-                            <span className="font-mono font-semibold tracking-wider text-emerald-200">
-                              {peer.e2eeFingerprint}
-                            </span>
+                          <div className="mt-2 space-y-1.5">
+                            <div className="flex items-center justify-between rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[11px]">
+                              <span className="flex items-center gap-1 text-emerald-300">
+                                <Shield className="h-3 w-3" />
+                                {turboDtlsOnly ? "DTLS Turbo" : "AES-256-GCM Code"}
+                              </span>
+                              <span className="font-mono font-semibold tracking-wider text-emerald-200">
+                                {peer.e2eeFingerprint}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-slate-900/90 px-2.5 py-1 font-mono text-[10px] text-slate-400">
+                              <span>
+                                {peer.routeLabel ?? "Checking route..."}
+                                {typeof peer.rttMs === "number"
+                                  ? ` • ${peer.rttMs}ms`
+                                  : ""}
+                              </span>
+                              <span>
+                                {peer.laneCount ?? 1}x Lanes •{" "}
+                                {Math.round((peer.maxChunkSize ?? 245760) / 1024)} KB/pkt
+                              </span>
+                            </div>
                           </div>
                         )}
 
@@ -587,17 +623,17 @@ export function LanShareApp() {
               </div>
               <ul className="mt-2 space-y-1.5 text-[11px] leading-relaxed">
                 <li>
-                  • <strong>Both Ends:</strong> Once connected, either PC or phone
-                  can send and receive files simultaneously.
+                  • <strong>4x Parallel Lanes:</strong> Streams{" "}
+                  <strong>240 KB packets</strong> across 4 unordered WebRTC
+                  lanes with <strong>2 MB read-ahead</strong>.
                 </li>
                 <li>
-                  • <strong>Packet Integrity:</strong> Files stream in{" "}
-                  <strong>64 KB CRC-32 packets</strong> directly over Wi-Fi.
+                  • <strong>Zero-Block OPFS Worker:</strong> Writes directly to
+                  local disk via a background Web Worker.
                 </li>
                 <li>
-                  • <strong>Connection Loss Recovery:</strong> Progress saves in{" "}
-                  <strong>IndexedDB</strong> and resumes from the exact packet
-                  when Wi-Fi returns.
+                  • <strong>Connection Loss Recovery:</strong> Progress saves
+                  and resumes from the exact missing packets when Wi-Fi returns.
                 </li>
               </ul>
             </section>

@@ -6,6 +6,7 @@ import {
   sanitizeFileName,
   validateOfferBounds,
 } from "@/lib/security/sanitize";
+import { opfsClient } from "@/lib/storage/opfs-client";
 import {
   assembleTransferBlob,
   clearChunksForTransfer,
@@ -28,13 +29,17 @@ import {
   encodePacket,
   getMissingChunkIndices,
   getTransferTagString,
+  HIGH_THROUGHPUT_CHUNK_SIZE,
   isChunkInRanges,
   mergeChunkIntoRanges,
   PACKET_FLAG_ENCRYPTED,
+  PACKET_FLAG_SKIP_CRC,
   PacketType,
   type ChunkRange,
 } from "@/lib/webrtc/packet";
 import type { WebRtcPeerManager } from "@/lib/webrtc/peer-manager";
+
+export type TransferStorageEngine = "opfs" | "idb";
 
 export interface TransferItem extends PersistedTransferRecord {
   speedBps: number;
@@ -42,6 +47,8 @@ export interface TransferItem extends PersistedTransferRecord {
   crcErrors: number;
   retransmits: number;
   hasFileHandle: boolean;
+  storageEngine?: TransferStorageEngine;
+  dtlsTurbo?: boolean;
   downloadUrl?: string;
 }
 
@@ -68,13 +75,16 @@ interface SenderRuntime {
 }
 
 interface ReceiverRuntime {
-  pendingChunks: Array<{ chunkIndex: number; data: ArrayBuffer }>;
+  storageEngine: TransferStorageEngine | null;
+  storageInitPromise: Promise<TransferStorageEngine> | null;
+  pendingChunks: Array<{ chunkIndex: number; offset: number; data: ArrayBuffer }>;
   flushTimer: ReturnType<typeof setTimeout> | null;
   flushing: boolean;
   completing: boolean;
   lastBytesMark: number;
   lastSpeedTime: number;
   lastAckTime: number;
+  lastMetaSaveTime: number;
 }
 
 export interface TransferEngineCallbacks {
@@ -90,11 +100,35 @@ export interface TransferEngineCallbacks {
   }) => void;
 }
 
-const HIGH_WATER_MARK = 512 * 1024;
-const LOW_WATER_MARK = 128 * 1024;
-const IDB_BATCH_SIZE = 16;
-const IDB_FLUSH_INTERVAL_MS = 300;
+// Per-lane SCTP watermarks (4 lanes × 1.5 MB = 6 MB total window)
+const LANE_HIGH_WATER_MARK = 1536 * 1024;
+const LANE_LOW_WATER_MARK = 512 * 1024;
+const SENDER_BATCH_CHUNKS = 8; // ~1.92 MB read-ahead block at 240 KB/chunk
+const RECEIVER_FLUSH_CHUNKS = 8; // ~1.92 MB zero-copy worker batch
+const RECEIVER_FLUSH_INTERVAL_MS = 150;
 const ACK_INTERVAL_MS = 250;
+const META_SAVE_INTERVAL_MS = 450;
+const UI_EMIT_THROTTLE_MS = 100;
+
+/**
+ * Zero-clamp yield using MessageChannel (avoids 4ms-15.6ms setTimeout browser clamping).
+ */
+const yieldMacro = (() => {
+  if (typeof MessageChannel === "undefined") {
+    return () => new Promise<void>((r) => setTimeout(r, 0));
+  }
+  const channel = new MessageChannel();
+  const waiters: Array<() => void> = [];
+  channel.port1.onmessage = () => {
+    const fn = waiters.shift();
+    if (fn) fn();
+  };
+  return () =>
+    new Promise<void>((resolve) => {
+      waiters.push(resolve);
+      channel.port2.postMessage(null);
+    });
+})();
 
 export class TransferEngine {
   private peerManager: WebRtcPeerManager | null = null;
@@ -106,7 +140,9 @@ export class TransferEngine {
   private receiverRuntimes = new Map<string, ReceiverRuntime>();
   private pendingOffers: IncomingOfferPrompt[] = [];
   private autoAccept = false;
-  private emitScheduled = false;
+  private turboDtlsOnly = false;
+  private emitTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastEmitTime = 0;
 
   constructor(callbacks: TransferEngineCallbacks) {
     this.callbacks = callbacks;
@@ -120,11 +156,14 @@ export class TransferEngine {
     this.autoAccept = enabled;
   }
 
+  setTurboDtlsOnly(enabled: boolean): void {
+    this.turboDtlsOnly = enabled;
+  }
+
   async hydrateFromDb(): Promise<void> {
     try {
       const records = await listTransferRecords();
       for (const rec of records) {
-        // Any previously active/assembling transfer across reload starts as disconnected/paused
         let normalizedStatus = rec.status;
         if (
           normalizedStatus === "transferring" ||
@@ -144,13 +183,16 @@ export class TransferEngine {
           hasFileHandle: this.senderFiles.has(rec.transferId),
         };
         this.items.set(rec.transferId, item);
-        this.tagToTransferId.set(getTransferTagString(rec.transferId), rec.transferId);
+        this.tagToTransferId.set(
+          getTransferTagString(rec.transferId),
+          rec.transferId
+        );
 
         if (normalizedStatus !== rec.status) {
           await saveTransferRecord(this.toPersisted(item));
         }
       }
-      this.scheduleEmit();
+      this.emitImmediate();
     } catch (err) {
       console.warn("IndexedDB hydration failed:", err);
     }
@@ -162,9 +204,14 @@ export class TransferEngine {
       throw new Error("Peer DataChannel is not open yet. Wait for connection.");
     }
 
+    const negotiatedChunkSize =
+      this.peerManager?.getMaxChunkPayloadSize(peerId) ??
+      HIGH_THROUGHPUT_CHUNK_SIZE;
+
     for (const file of files) {
       const transferId = crypto.randomUUID();
-      const chunkSize = DEFAULT_CHUNK_SIZE;
+      const chunkSize =
+        file.size <= DEFAULT_CHUNK_SIZE ? DEFAULT_CHUNK_SIZE : negotiatedChunkSize;
       const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
 
       const item: TransferItem = {
@@ -188,13 +235,14 @@ export class TransferEngine {
         crcErrors: 0,
         retransmits: 0,
         hasFileHandle: true,
+        dtlsTurbo: this.turboDtlsOnly,
       };
 
       this.senderFiles.set(transferId, file);
       this.items.set(transferId, item);
       this.tagToTransferId.set(getTransferTagString(transferId), transferId);
       await saveTransferRecord(this.toPersisted(item));
-      this.scheduleEmit();
+      this.emitImmediate();
 
       this.sendControl(peerId, {
         kind: "TRANSFER_OFFER",
@@ -205,6 +253,7 @@ export class TransferEngine {
         lastModified: item.lastModified,
         chunkSize: item.chunkSize,
         totalChunks: item.totalChunks,
+        dtlsTurbo: this.turboDtlsOnly,
       });
     }
     this.syncActiveTransferFlag();
@@ -225,7 +274,7 @@ export class TransferEngine {
     item.error = undefined;
     item.status = "waiting_acceptance";
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
 
     this.sendControl(item.peerId, {
       kind: "TRANSFER_OFFER",
@@ -236,19 +285,23 @@ export class TransferEngine {
       lastModified: item.lastModified,
       chunkSize: item.chunkSize,
       totalChunks: item.totalChunks,
+      dtlsTurbo: item.dtlsTurbo,
     });
   }
 
   async acceptIncomingOffer(transferId: string): Promise<void> {
-    this.pendingOffers = this.pendingOffers.filter((o) => o.transferId !== transferId);
+    this.pendingOffers = this.pendingOffers.filter(
+      (o) => o.transferId !== transferId
+    );
     this.emitTopOffer();
 
     const item = this.items.get(transferId);
     if (!item) return;
 
+    await this.ensureReceiverStorageReady(item);
     item.status = "transferring";
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
 
     this.sendControl(item.peerId, {
@@ -259,7 +312,9 @@ export class TransferEngine {
   }
 
   async declineIncomingOffer(transferId: string): Promise<void> {
-    this.pendingOffers = this.pendingOffers.filter((o) => o.transferId !== transferId);
+    this.pendingOffers = this.pendingOffers.filter(
+      (o) => o.transferId !== transferId
+    );
     this.emitTopOffer();
 
     const item = this.items.get(transferId);
@@ -273,7 +328,7 @@ export class TransferEngine {
 
     item.status = "cancelled";
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -285,7 +340,7 @@ export class TransferEngine {
       const rt = this.senderRuntimes.get(transferId);
       if (rt) rt.paused = true;
     } else {
-      await this.flushReceiverBatch(transferId);
+      await this.flushReceiverBatch(transferId, true);
     }
 
     item.status = "paused";
@@ -293,7 +348,7 @@ export class TransferEngine {
     item.etaSeconds = null;
     await saveTransferRecord(this.toPersisted(item));
     this.sendControl(item.peerId, { kind: "TRANSFER_PAUSE", transferId });
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -304,11 +359,12 @@ export class TransferEngine {
     if (!this.peerManager?.getDataChannel(item.peerId)) {
       this.peerManager?.connectToPeer(item.peerId);
       item.status = "disconnected";
-      this.scheduleEmit();
+      this.emitImmediate();
       return;
     }
 
     if (item.direction === "receive") {
+      await this.ensureReceiverStorageReady(item);
       item.status = "transferring";
       await saveTransferRecord(this.toPersisted(item));
       this.sendControl(item.peerId, {
@@ -319,12 +375,11 @@ export class TransferEngine {
     } else {
       if (!this.senderFiles.has(transferId)) {
         item.error = "Re-select the file to resume after page reload.";
-        this.scheduleEmit();
+        this.emitImmediate();
         return;
       }
       item.status = "transferring";
       await saveTransferRecord(this.toPersisted(item));
-      // Send offer so receiver responds with its exact receivedRanges (or resumes)
       this.sendControl(item.peerId, {
         kind: "TRANSFER_OFFER",
         transferId: item.transferId,
@@ -334,10 +389,11 @@ export class TransferEngine {
         lastModified: item.lastModified,
         chunkSize: item.chunkSize,
         totalChunks: item.totalChunks,
+        dtlsTurbo: item.dtlsTurbo,
       });
     }
 
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -356,10 +412,13 @@ export class TransferEngine {
       const rt = this.receiverRuntimes.get(transferId);
       if (rt?.flushTimer) clearTimeout(rt.flushTimer);
       this.receiverRuntimes.delete(transferId);
+      await opfsClient.remove(transferId);
       await clearChunksForTransfer(transferId).catch(() => undefined);
     }
 
-    this.pendingOffers = this.pendingOffers.filter((o) => o.transferId !== transferId);
+    this.pendingOffers = this.pendingOffers.filter(
+      (o) => o.transferId !== transferId
+    );
     this.emitTopOffer();
 
     this.sendControl(item.peerId, { kind: "TRANSFER_CANCEL", transferId });
@@ -367,7 +426,7 @@ export class TransferEngine {
     item.speedBps = 0;
     item.etaSeconds = null;
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -382,31 +441,33 @@ export class TransferEngine {
     if (rx?.flushTimer) clearTimeout(rx.flushTimer);
     this.receiverRuntimes.delete(transferId);
     this.items.delete(transferId);
+    await opfsClient.remove(transferId);
     await deleteTransferData(transferId).catch(() => undefined);
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
   onDataChannelOpen(remotePeerId: string): void {
-    // Automatically resume transfers that were interrupted by connection loss
     for (const item of this.items.values()) {
       if (item.peerId !== remotePeerId) continue;
 
       if (item.direction === "receive" && item.status === "disconnected") {
-        item.status = "transferring";
-        item.error = undefined;
-        void saveTransferRecord(this.toPersisted(item));
-        this.sendControl(remotePeerId, {
-          kind: "RESUME_SYNC",
-          transferId: item.transferId,
-          receivedRanges: item.receivedRanges,
+        void this.ensureReceiverStorageReady(item).then(() => {
+          item.status = "transferring";
+          item.error = undefined;
+          void saveTransferRecord(this.toPersisted(item));
+          this.sendControl(remotePeerId, {
+            kind: "RESUME_SYNC",
+            transferId: item.transferId,
+            receivedRanges: item.receivedRanges,
+          });
+          this.emitImmediate();
         });
       } else if (
         item.direction === "send" &&
         (item.status === "disconnected" || item.status === "waiting_acceptance") &&
         this.senderFiles.has(item.transferId)
       ) {
-        // Re-offer so even if receiver didn't have it or reloaded, both sides sync cleanly
         this.sendControl(remotePeerId, {
           kind: "TRANSFER_OFFER",
           transferId: item.transferId,
@@ -416,10 +477,11 @@ export class TransferEngine {
           lastModified: item.lastModified,
           chunkSize: item.chunkSize,
           totalChunks: item.totalChunks,
+          dtlsTurbo: item.dtlsTurbo,
         });
       }
     }
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -435,7 +497,7 @@ export class TransferEngine {
           const rt = this.senderRuntimes.get(item.transferId);
           if (rt) rt.paused = true;
         } else {
-          void this.flushReceiverBatch(item.transferId);
+          void this.flushReceiverBatch(item.transferId, true);
         }
         item.status = "disconnected";
         item.speedBps = 0;
@@ -443,7 +505,7 @@ export class TransferEngine {
         void saveTransferRecord(this.toPersisted(item));
       }
     }
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -460,7 +522,11 @@ export class TransferEngine {
 
     try {
       const maybeEnvelope = JSON.parse(raw) as { enc?: number; b64?: string };
-      if (maybeEnvelope && maybeEnvelope.enc === 1 && typeof maybeEnvelope.b64 === "string") {
+      if (
+        maybeEnvelope &&
+        maybeEnvelope.enc === 1 &&
+        typeof maybeEnvelope.b64 === "string"
+      ) {
         if (!peerCrypto?.aesKey) return;
         const bin = Uint8Array.from(atob(maybeEnvelope.b64), (c) =>
           c.charCodeAt(0)
@@ -468,8 +534,7 @@ export class TransferEngine {
         const aad = new TextEncoder().encode("lanpulse-ctrl-v1");
         const plain = await decryptPacketPayload(peerCrypto.aesKey, bin, aad);
         jsonText = new TextDecoder().decode(plain);
-      } else if (peerCrypto?.aesKey) {
-        // Reject unencrypted control messages once E2EE session key is established
+      } else if (peerCrypto?.aesKey && !this.turboDtlsOnly) {
         return;
       }
     } catch {
@@ -557,9 +622,10 @@ export class TransferEngine {
 
     const peerCrypto = this.peerManager?.getPeerCrypto(remotePeerId);
     const isEncryptedFlag = (decoded.flags & PACKET_FLAG_ENCRYPTED) !== 0;
+    const allowUnencryptedTurbo =
+      this.turboDtlsOnly && item.dtlsTurbo === true;
 
-    // Enforce E2EE whenever session key exists (prevent downgrade attacks)
-    if (peerCrypto?.aesKey && !isEncryptedFlag) {
+    if (peerCrypto?.aesKey && !isEncryptedFlag && !allowUnencryptedTurbo) {
       return;
     }
 
@@ -574,7 +640,6 @@ export class TransferEngine {
           aad
         );
       } catch {
-        // AES-GCM authentication tag failure (tampered or corrupted packet)
         item.crcErrors += 1;
         this.callbacks.onPacketActivity?.({
           direction: "rx",
@@ -602,6 +667,9 @@ export class TransferEngine {
     if (decoded.chunkIndex >= item.totalChunks) return;
     if (plainPayload.byteLength > item.chunkSize) return;
 
+    const rt = this.getOrCreateReceiverRuntime(transferId);
+    await this.ensureReceiverStorageReady(item);
+
     if (!isChunkInRanges(decoded.chunkIndex, item.receivedRanges)) {
       const payloadCopy = plainPayload.slice().buffer;
       item.receivedRanges = mergeChunkIntoRanges(
@@ -611,9 +679,9 @@ export class TransferEngine {
       item.receivedCount = countChunksInRanges(item.receivedRanges);
       item.status = "transferring";
 
-      const rt = this.getOrCreateReceiverRuntime(transferId);
       rt.pendingChunks.push({
         chunkIndex: decoded.chunkIndex,
+        offset: decoded.chunkIndex * item.chunkSize,
         data: payloadCopy,
       });
 
@@ -628,13 +696,13 @@ export class TransferEngine {
         crcOk: true,
       });
 
-      if (rt.pendingChunks.length >= IDB_BATCH_SIZE) {
-        void this.flushReceiverBatch(transferId);
+      if (rt.pendingChunks.length >= RECEIVER_FLUSH_CHUNKS) {
+        void this.flushReceiverBatch(transferId, false);
       } else if (!rt.flushTimer) {
         rt.flushTimer = setTimeout(() => {
           rt.flushTimer = null;
-          void this.flushReceiverBatch(transferId);
-        }, IDB_FLUSH_INTERVAL_MS);
+          void this.flushReceiverBatch(transferId, false);
+        }, RECEIVER_FLUSH_INTERVAL_MS);
       }
 
       const now = Date.now();
@@ -660,7 +728,6 @@ export class TransferEngine {
     remotePeerId: string,
     msg: Extract<ControlMessage, { kind: "TRANSFER_OFFER" }>
   ): Promise<void> {
-    // Enforce Device Lock & offer bounds validation against malicious payloads
     const lockedId = this.peerManager?.getLockedPeerId();
     if (lockedId && lockedId !== remotePeerId) {
       this.sendControl(remotePeerId, {
@@ -692,9 +759,9 @@ export class TransferEngine {
     const existing = this.items.get(msg.transferId);
 
     if (existing) {
-      // Resuming an already-known transfer!
       existing.peerId = remotePeerId;
       existing.peerName = peerName;
+      existing.dtlsTurbo = Boolean(msg.dtlsTurbo && this.turboDtlsOnly);
       if (existing.status === "completed") {
         this.sendControl(remotePeerId, {
           kind: "TRANSFER_COMPLETE",
@@ -702,7 +769,11 @@ export class TransferEngine {
         });
         return;
       }
-      if (existing.status === "disconnected" || existing.status === "transferring") {
+      if (
+        existing.status === "disconnected" ||
+        existing.status === "transferring"
+      ) {
+        await this.ensureReceiverStorageReady(existing);
         existing.status = "transferring";
         await saveTransferRecord(this.toPersisted(existing));
         this.sendControl(remotePeerId, {
@@ -710,7 +781,7 @@ export class TransferEngine {
           transferId: msg.transferId,
           receivedRanges: existing.receivedRanges,
         });
-        this.scheduleEmit();
+        this.emitImmediate();
         return;
       }
     }
@@ -736,6 +807,7 @@ export class TransferEngine {
       crcErrors: 0,
       retransmits: 0,
       hasFileHandle: false,
+      dtlsTurbo: Boolean(msg.dtlsTurbo && this.turboDtlsOnly),
     };
 
     this.items.set(msg.transferId, item);
@@ -764,7 +836,7 @@ export class TransferEngine {
       });
       this.emitTopOffer();
     }
-    this.scheduleEmit();
+    this.emitImmediate();
   }
 
   private async onTransferAcceptOrResume(
@@ -781,7 +853,7 @@ export class TransferEngine {
     if (item.totalChunks > 0 && item.receivedCount >= item.totalChunks) {
       item.status = "completed";
       await saveTransferRecord(this.toPersisted(item));
-      this.scheduleEmit();
+      this.emitImmediate();
       return;
     }
 
@@ -790,7 +862,7 @@ export class TransferEngine {
       item.status = "paused";
       item.error = "Re-select the file to resume sending.";
       await saveTransferRecord(this.toPersisted(item));
-      this.scheduleEmit();
+      this.emitImmediate();
       return;
     }
 
@@ -817,12 +889,32 @@ export class TransferEngine {
     rt.queue = missing;
     this.senderRuntimes.set(transferId, rt);
 
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
 
     if (!rt.running) {
       void this.pumpSender(transferId);
     }
+  }
+
+  private isContiguous(indices: number[]): boolean {
+    for (let i = 1; i < indices.length; i++) {
+      if (indices[i] !== indices[i - 1] + 1) return false;
+    }
+    return true;
+  }
+
+  private pickLightestLane(channels: RTCDataChannel[]): RTCDataChannel | null {
+    let best: RTCDataChannel | null = null;
+    let lowest = Infinity;
+    for (const ch of channels) {
+      if (ch.readyState !== "open") continue;
+      if (ch.bufferedAmount < lowest) {
+        lowest = ch.bufferedAmount;
+        best = ch;
+      }
+    }
+    return best;
   }
 
   private async pumpSender(transferId: string): Promise<void> {
@@ -834,23 +926,26 @@ export class TransferEngine {
     rt.running = true;
     rt.lastSpeedTime = Date.now();
     rt.lastBytesMark = item.receivedCount * item.chunkSize;
-    let sentSinceYield = 0;
+    let sliceStartMs = performance.now();
 
     try {
-      // Special case: 0-byte empty file
       if (item.totalChunks === 0) {
         const dc = this.peerManager?.getDataChannel(item.peerId);
         if (dc) {
           const peerCrypto = this.peerManager?.getPeerCrypto(item.peerId);
+          const encryptActive =
+            Boolean(peerCrypto?.aesKey) && !item.dtlsTurbo;
           let payload = new Uint8Array(0);
           let flags = 0;
-          if (peerCrypto?.aesKey) {
+          if (encryptActive && peerCrypto?.aesKey) {
             payload = await encryptPacketPayload(
               peerCrypto.aesKey,
               payload,
               buildPacketAad(transferId, 0, PacketType.EOF)
             );
-            flags = PACKET_FLAG_ENCRYPTED;
+            flags = PACKET_FLAG_ENCRYPTED | PACKET_FLAG_SKIP_CRC;
+          } else if (item.dtlsTurbo) {
+            flags = PACKET_FLAG_SKIP_CRC;
           }
           const eofPacket = encodePacket({
             type: PacketType.EOF,
@@ -865,75 +960,145 @@ export class TransferEngine {
       }
 
       while (!rt.paused && !rt.cancelled) {
-        const nextIndex =
-          rt.retryQueue.length > 0 ? rt.retryQueue.shift()! : rt.queue.shift();
-
-        if (nextIndex === undefined) {
-          break;
+        // Pop batch of up to SENDER_BATCH_CHUNKS (prioritizing retries)
+        const batchIndices: number[] = [];
+        while (
+          batchIndices.length < SENDER_BATCH_CHUNKS &&
+          (rt.retryQueue.length > 0 || rt.queue.length > 0)
+        ) {
+          const idx =
+            rt.retryQueue.length > 0 ? rt.retryQueue.shift()! : rt.queue.shift()!;
+          batchIndices.push(idx);
         }
+        if (batchIndices.length === 0) break;
 
-        const dc = this.peerManager?.getDataChannel(item.peerId);
-        if (!dc || dc.readyState !== "open") {
-          // Put chunk back so it is never skipped on disconnect
-          rt.queue.unshift(nextIndex);
+        let lanes = this.peerManager?.getBulkChannels(item.peerId) ?? [];
+        if (lanes.length === 0) {
+          rt.queue.unshift(...batchIndices);
           rt.paused = true;
           break;
         }
 
-        if (dc.bufferedAmount > HIGH_WATER_MARK) {
-          await this.waitForBufferDrain(dc, rt);
+        // Wait if every bulk lane exceeds LANE_HIGH_WATER_MARK
+        let lightest = this.pickLightestLane(lanes);
+        if (lightest && lightest.bufferedAmount > LANE_HIGH_WATER_MARK) {
+          await this.waitForAnyLaneDrain(lanes, rt);
           if (rt.paused || rt.cancelled) {
-            rt.queue.unshift(nextIndex);
+            rt.queue.unshift(...batchIndices);
             break;
           }
         }
 
-        const start = nextIndex * item.chunkSize;
-        const end = Math.min(start + item.chunkSize, file.size);
-        const sliceBuf = await file.slice(start, end).arrayBuffer();
-
-        let wirePayload: Uint8Array<ArrayBuffer> = new Uint8Array(sliceBuf);
-        let flags = 0;
-        const peerCrypto = this.peerManager?.getPeerCrypto(item.peerId);
-        if (peerCrypto?.aesKey) {
-          wirePayload = await encryptPacketPayload(
-            peerCrypto.aesKey,
-            wirePayload,
-            buildPacketAad(transferId, nextIndex, PacketType.CHUNK)
+        // Read-ahead optimization: single File.slice() for contiguous chunks
+        let rawSlices: Uint8Array[];
+        if (batchIndices.length > 1 && this.isContiguous(batchIndices)) {
+          const blockStart = batchIndices[0] * item.chunkSize;
+          const lastIdx = batchIndices[batchIndices.length - 1];
+          const blockEnd = Math.min(
+            (lastIdx + 1) * item.chunkSize,
+            file.size
           );
-          flags = PACKET_FLAG_ENCRYPTED;
+          const blockBuf = await file.slice(blockStart, blockEnd).arrayBuffer();
+          const blockView = new Uint8Array(blockBuf);
+          rawSlices = batchIndices.map((idx) => {
+            const relStart = (idx - batchIndices[0]) * item.chunkSize;
+            const relEnd = Math.min(
+              relStart + item.chunkSize,
+              blockView.byteLength
+            );
+            return blockView.subarray(relStart, relEnd);
+          });
+        } else {
+          rawSlices = await Promise.all(
+            batchIndices.map(async (idx) => {
+              const s = idx * item.chunkSize;
+              const e = Math.min(s + item.chunkSize, file.size);
+              return new Uint8Array(await file.slice(s, e).arrayBuffer());
+            })
+          );
         }
 
-        // Check connection again after async File.slice + AES-GCM encrypt
-        const activeDc = this.peerManager?.getDataChannel(item.peerId);
-        if (!activeDc || activeDc.readyState !== "open" || rt.paused || rt.cancelled) {
-          rt.queue.unshift(nextIndex);
-          break;
+        const peerCrypto = this.peerManager?.getPeerCrypto(item.peerId);
+        const useAppAes = Boolean(peerCrypto?.aesKey) && !item.dtlsTurbo;
+
+        // Parallel AES-256-GCM encryption + binary packet framing
+        const framedPackets = await Promise.all(
+          batchIndices.map(async (chunkIdx, i) => {
+            const rawSlice = rawSlices[i];
+            let wirePayload = rawSlice;
+            let flags = 0;
+
+            if (useAppAes && peerCrypto?.aesKey) {
+              wirePayload = await encryptPacketPayload(
+                peerCrypto.aesKey,
+                rawSlice,
+                buildPacketAad(transferId, chunkIdx, PacketType.CHUNK)
+              );
+              flags = PACKET_FLAG_ENCRYPTED | PACKET_FLAG_SKIP_CRC;
+            } else if (item.dtlsTurbo) {
+              flags = PACKET_FLAG_SKIP_CRC;
+            }
+
+            return {
+              chunkIdx,
+              rawBytes: rawSlice.byteLength,
+              packet: encodePacket({
+                type: PacketType.CHUNK,
+                transferId,
+                chunkIndex: chunkIdx,
+                payload: wirePayload,
+                flags,
+              }),
+            };
+          })
+        );
+
+        // Stripe batch across the lightest open bulk DataChannel lanes
+        for (let i = 0; i < framedPackets.length; i++) {
+          if (rt.paused || rt.cancelled) {
+            const remaining = framedPackets.slice(i).map((f) => f.chunkIdx);
+            rt.queue.unshift(...remaining);
+            break;
+          }
+
+          lanes = this.peerManager?.getBulkChannels(item.peerId) ?? [];
+          lightest = this.pickLightestLane(lanes);
+          if (!lightest) {
+            const remaining = framedPackets.slice(i).map((f) => f.chunkIdx);
+            rt.queue.unshift(...remaining);
+            rt.paused = true;
+            break;
+          }
+
+          if (lightest.bufferedAmount > LANE_HIGH_WATER_MARK) {
+            await this.waitForAnyLaneDrain(lanes, rt);
+            lightest = this.pickLightestLane(
+              this.peerManager?.getBulkChannels(item.peerId) ?? []
+            );
+            if (!lightest || rt.paused || rt.cancelled) {
+              const remaining = framedPackets.slice(i).map((f) => f.chunkIdx);
+              rt.queue.unshift(...remaining);
+              break;
+            }
+          }
+
+          const itemPkt = framedPackets[i];
+          lightest.send(itemPkt.packet);
+
+          this.callbacks.onPacketActivity?.({
+            direction: "tx",
+            transferId,
+            chunkIndex: itemPkt.chunkIdx,
+            totalChunks: item.totalChunks,
+            bytes: itemPkt.rawBytes,
+            crcOk: true,
+          });
         }
 
-        const packet = encodePacket({
-          type: PacketType.CHUNK,
-          transferId,
-          chunkIndex: nextIndex,
-          payload: wirePayload,
-          flags,
-        });
-
-        activeDc.send(packet);
-
-        this.callbacks.onPacketActivity?.({
-          direction: "tx",
-          transferId,
-          chunkIndex: nextIndex,
-          totalChunks: item.totalChunks,
-          bytes: sliceBuf.byteLength,
-          crcOk: true,
-        });
-
-        sentSinceYield++;
-        if (sentSinceYield >= 8) {
-          sentSinceYield = 0;
-          await new Promise<void>((r) => setTimeout(r, 0));
+        // Zero-clamp MessageChannel yield only when budget > 8ms
+        if (performance.now() - sliceStartMs >= 8) {
+          await yieldMacro();
+          sliceStartMs = performance.now();
         }
       }
     } catch (err) {
@@ -942,49 +1107,63 @@ export class TransferEngine {
       await saveTransferRecord(this.toPersisted(item));
     } finally {
       rt.running = false;
-      this.scheduleEmit();
+      this.emitImmediate();
       this.syncActiveTransferFlag();
     }
   }
 
-  private waitForBufferDrain(
-    dc: RTCDataChannel,
+  private waitForAnyLaneDrain(
+    lanes: RTCDataChannel[],
     rt: SenderRuntime
   ): Promise<void> {
     return new Promise((resolve) => {
-      if (dc.bufferedAmount <= LOW_WATER_MARK || dc.readyState !== "open" || rt.paused || rt.cancelled) {
+      const anyBelow = lanes.some(
+        (ch) =>
+          ch.readyState === "open" && ch.bufferedAmount <= LANE_LOW_WATER_MARK
+      );
+      if (anyBelow || rt.paused || rt.cancelled) {
         resolve();
         return;
       }
 
-      dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
       let settled = false;
-
       const cleanup = () => {
         if (settled) return;
         settled = true;
-        dc.removeEventListener("bufferedamountlow", onLow);
-        dc.removeEventListener("close", onClose);
+        for (const ch of lanes) {
+          ch.removeEventListener("bufferedamountlow", onLow);
+          ch.removeEventListener("close", onCheck);
+        }
         clearInterval(guard);
         resolve();
       };
 
       const onLow = () => cleanup();
-      const onClose = () => cleanup();
+      const onCheck = () => {
+        const allClosed = lanes.every((ch) => ch.readyState !== "open");
+        if (allClosed || rt.paused || rt.cancelled) cleanup();
+      };
 
-      dc.addEventListener("bufferedamountlow", onLow);
-      dc.addEventListener("close", onClose);
+      for (const ch of lanes) {
+        ch.bufferedAmountLowThreshold = LANE_LOW_WATER_MARK;
+        ch.addEventListener("bufferedamountlow", onLow);
+        ch.addEventListener("close", onCheck);
+      }
 
       const guard = setInterval(() => {
         if (
           rt.paused ||
           rt.cancelled ||
-          dc.readyState !== "open" ||
-          dc.bufferedAmount <= LOW_WATER_MARK
+          lanes.every((ch) => ch.readyState !== "open") ||
+          lanes.some(
+            (ch) =>
+              ch.readyState === "open" &&
+              ch.bufferedAmount <= LANE_LOW_WATER_MARK
+          )
         ) {
           cleanup();
         }
-      }, 150);
+      }, 60);
     });
   }
 
@@ -1006,12 +1185,17 @@ export class TransferEngine {
     if (rt) {
       const now = Date.now();
       const elapsedSec = (now - rt.lastSpeedTime) / 1000;
-      if (elapsedSec >= 0.35) {
-        const bytesNow = Math.min(item.receivedCount * item.chunkSize, item.fileSize);
+      if (elapsedSec >= 0.25) {
+        const bytesNow = Math.min(
+          item.receivedCount * item.chunkSize,
+          item.fileSize
+        );
         const delta = Math.max(0, bytesNow - rt.lastBytesMark);
         const instantSpeed = delta / elapsedSec;
         item.speedBps =
-          item.speedBps === 0 ? instantSpeed : item.speedBps * 0.6 + instantSpeed * 0.4;
+          item.speedBps === 0
+            ? instantSpeed
+            : item.speedBps * 0.55 + instantSpeed * 0.45;
         const remainingBytes = Math.max(0, item.fileSize - bytesNow);
         item.etaSeconds = item.speedBps > 0 ? remainingBytes / item.speedBps : null;
         rt.lastBytesMark = bytesNow;
@@ -1049,7 +1233,7 @@ export class TransferEngine {
     const rt = this.senderRuntimes.get(transferId);
     if (rt) rt.paused = true;
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -1063,7 +1247,7 @@ export class TransferEngine {
     item.error = reason || "Declined by recipient";
     this.senderFiles.delete(transferId);
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -1074,13 +1258,13 @@ export class TransferEngine {
       const rt = this.senderRuntimes.get(transferId);
       if (rt) rt.paused = true;
     } else {
-      await this.flushReceiverBatch(transferId);
+      await this.flushReceiverBatch(transferId, true);
     }
     item.status = "paused";
     item.speedBps = 0;
     item.etaSeconds = null;
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -1095,15 +1279,18 @@ export class TransferEngine {
       }
       this.senderFiles.delete(transferId);
     } else {
+      await opfsClient.remove(transferId);
       await clearChunksForTransfer(transferId).catch(() => undefined);
     }
-    this.pendingOffers = this.pendingOffers.filter((o) => o.transferId !== transferId);
+    this.pendingOffers = this.pendingOffers.filter(
+      (o) => o.transferId !== transferId
+    );
     this.emitTopOffer();
 
     item.status = "cancelled";
     item.speedBps = 0;
     await saveTransferRecord(this.toPersisted(item));
-    this.scheduleEmit();
+    this.emitImmediate();
     this.syncActiveTransferFlag();
   }
 
@@ -1111,6 +1298,8 @@ export class TransferEngine {
     let rt = this.receiverRuntimes.get(transferId);
     if (!rt) {
       rt = {
+        storageEngine: null,
+        storageInitPromise: null,
         pendingChunks: [],
         flushTimer: null,
         flushing: false,
@@ -1118,20 +1307,46 @@ export class TransferEngine {
         lastBytesMark: 0,
         lastSpeedTime: Date.now(),
         lastAckTime: 0,
+        lastMetaSaveTime: 0,
       };
       this.receiverRuntimes.set(transferId, rt);
     }
     return rt;
   }
 
+  private async ensureReceiverStorageReady(
+    item: TransferItem
+  ): Promise<TransferStorageEngine> {
+    const rt = this.getOrCreateReceiverRuntime(item.transferId);
+    if (rt.storageEngine) return rt.storageEngine;
+    if (!rt.storageInitPromise) {
+      rt.storageInitPromise = (async () => {
+        const useOpfs = await opfsClient.open(
+          item.transferId,
+          item.fileSize,
+          item.receivedCount > 0
+        );
+        const engine: TransferStorageEngine = useOpfs ? "opfs" : "idb";
+        rt.storageEngine = engine;
+        item.storageEngine = engine;
+        return engine;
+      })();
+    }
+    return rt.storageInitPromise;
+  }
+
   private updateReceiverSpeed(item: TransferItem, rt: ReceiverRuntime): void {
     const now = Date.now();
     const elapsedSec = (now - rt.lastSpeedTime) / 1000;
-    if (elapsedSec >= 0.35) {
-      const bytesNow = Math.min(item.receivedCount * item.chunkSize, item.fileSize);
+    if (elapsedSec >= 0.25) {
+      const bytesNow = Math.min(
+        item.receivedCount * item.chunkSize,
+        item.fileSize
+      );
       const delta = Math.max(0, bytesNow - rt.lastBytesMark);
       const instant = delta / elapsedSec;
-      item.speedBps = item.speedBps === 0 ? instant : item.speedBps * 0.6 + instant * 0.4;
+      item.speedBps =
+        item.speedBps === 0 ? instant : item.speedBps * 0.55 + instant * 0.45;
       const remaining = Math.max(0, item.fileSize - bytesNow);
       item.etaSeconds = item.speedBps > 0 ? remaining / item.speedBps : null;
       rt.lastBytesMark = bytesNow;
@@ -1139,7 +1354,10 @@ export class TransferEngine {
     }
   }
 
-  private async flushReceiverBatch(transferId: string): Promise<void> {
+  private async flushReceiverBatch(
+    transferId: string,
+    forceMetaSave: boolean
+  ): Promise<void> {
     const rt = this.receiverRuntimes.get(transferId);
     const item = this.items.get(transferId);
     if (!rt || !item || rt.flushing) return;
@@ -1148,19 +1366,32 @@ export class TransferEngine {
     rt.flushing = true;
     const batch = rt.pendingChunks.splice(0);
     try {
-      await saveChunksBatch(
-        transferId,
-        batch,
-        item.receivedRanges,
-        item.status
-      );
+      const engine = await this.ensureReceiverStorageReady(item);
+      if (engine === "opfs") {
+        await opfsClient.writeBatch(
+          transferId,
+          batch.map((c) => ({ offset: c.offset, data: c.data }))
+        );
+        const now = Date.now();
+        if (forceMetaSave || now - rt.lastMetaSaveTime >= META_SAVE_INTERVAL_MS) {
+          rt.lastMetaSaveTime = now;
+          await saveTransferRecord(this.toPersisted(item));
+        }
+      } else {
+        await saveChunksBatch(
+          transferId,
+          batch.map((c) => ({ chunkIndex: c.chunkIndex, data: c.data })),
+          item.receivedRanges,
+          item.status
+        );
+      }
     } catch (err) {
-      // Re-queue if transient error, or mark storage error
-      item.error = err instanceof Error ? err.message : "Failed saving chunks locally";
+      item.error =
+        err instanceof Error ? err.message : "Failed saving chunks locally";
     } finally {
       rt.flushing = false;
       if (rt.pendingChunks.length > 0 && !rt.completing) {
-        void this.flushReceiverBatch(transferId);
+        void this.flushReceiverBatch(transferId, forceMetaSave);
       }
     }
   }
@@ -1176,21 +1407,30 @@ export class TransferEngine {
       rt.flushTimer = null;
     }
 
-    // Wait for any in-flight flush, then flush remainder
     while (rt.flushing) {
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 15));
     }
+
+    const engine = await this.ensureReceiverStorageReady(item);
     if (rt.pendingChunks.length > 0) {
-      await saveChunksBatch(
-        transferId,
-        rt.pendingChunks.splice(0),
-        item.receivedRanges,
-        "assembling"
-      );
+      const remainder = rt.pendingChunks.splice(0);
+      if (engine === "opfs") {
+        await opfsClient.writeBatch(
+          transferId,
+          remainder.map((c) => ({ offset: c.offset, data: c.data }))
+        );
+      } else {
+        await saveChunksBatch(
+          transferId,
+          remainder.map((c) => ({ chunkIndex: c.chunkIndex, data: c.data })),
+          item.receivedRanges,
+          "assembling"
+        );
+      }
     }
 
     item.status = "assembling";
-    this.scheduleEmit();
+    this.emitImmediate();
 
     try {
       const lowerMime = (item.mimeType || "").toLowerCase();
@@ -1203,11 +1443,23 @@ export class TransferEngine {
         ? "application/octet-stream"
         : item.mimeType || "application/octet-stream";
 
-      const blob = await assembleTransferBlob(
-        transferId,
-        item.totalChunks,
-        safeBlobMime
-      );
+      let blob: Blob;
+      if (engine === "opfs") {
+        const diskFile = await opfsClient.finalizeGetFile(
+          transferId,
+          item.fileSize
+        );
+        // Slice wrapper assigns safe MIME with zero RAM copy
+        blob = diskFile.slice(0, diskFile.size, safeBlobMime);
+      } else {
+        blob = await assembleTransferBlob(
+          transferId,
+          item.totalChunks,
+          safeBlobMime
+        );
+        await clearChunksForTransfer(transferId).catch(() => undefined);
+      }
+
       const url = URL.createObjectURL(blob);
       item.downloadUrl = url;
       item.status = "completed";
@@ -1215,22 +1467,19 @@ export class TransferEngine {
       item.etaSeconds = 0;
       await saveTransferRecord(this.toPersisted(item));
 
-      // Notify sender & trigger browser download automatically
       this.sendControl(item.peerId, {
         kind: "TRANSFER_COMPLETE",
         transferId,
       });
       this.triggerBrowserDownload(url, sanitizeFileName(item.fileName));
-
-      // Free raw chunk entries in IndexedDB once assembled into Blob URL
-      await clearChunksForTransfer(transferId).catch(() => undefined);
     } catch (err) {
       item.status = "failed";
-      item.error = err instanceof Error ? err.message : "Failed assembling file";
+      item.error =
+        err instanceof Error ? err.message : "Failed assembling file";
       await saveTransferRecord(this.toPersisted(item));
     } finally {
       this.receiverRuntimes.delete(transferId);
-      this.scheduleEmit();
+      this.emitImmediate();
       this.syncActiveTransferFlag();
     }
   }
@@ -1251,17 +1500,24 @@ export class TransferEngine {
     void this.dispatchControl(peerId, msg);
   }
 
-  private async dispatchControl(peerId: string, msg: ControlMessage): Promise<void> {
+  private async dispatchControl(
+    peerId: string,
+    msg: ControlMessage
+  ): Promise<void> {
     const dc = this.peerManager?.getDataChannel(peerId);
     if (!dc || dc.readyState !== "open") return;
 
     try {
       const jsonText = encodeControlMessage(msg);
       const peerCrypto = this.peerManager?.getPeerCrypto(peerId);
-      if (peerCrypto?.aesKey) {
+      if (peerCrypto?.aesKey && !this.turboDtlsOnly) {
         const plain = new TextEncoder().encode(jsonText);
         const aad = new TextEncoder().encode("lanpulse-ctrl-v1");
-        const encrypted = await encryptPacketPayload(peerCrypto.aesKey, plain, aad);
+        const encrypted = await encryptPacketPayload(
+          peerCrypto.aesKey,
+          plain,
+          aad
+        );
         let binary = "";
         for (let i = 0; i < encrypted.length; i++) {
           binary += String.fromCharCode(encrypted[i]);
@@ -1307,15 +1563,28 @@ export class TransferEngine {
     this.callbacks.onIncomingOffer(this.pendingOffers[0] ?? null);
   }
 
+  private emitImmediate(): void {
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
+    this.lastEmitTime = Date.now();
+    const list = Array.from(this.items.values()).sort(
+      (a, b) => b.updatedAt - a.updatedAt
+    );
+    this.callbacks.onTransfersChanged(list);
+  }
+
   private scheduleEmit(): void {
-    if (this.emitScheduled) return;
-    this.emitScheduled = true;
-    queueMicrotask(() => {
-      this.emitScheduled = false;
-      const list = Array.from(this.items.values()).sort(
-        (a, b) => b.updatedAt - a.updatedAt
-      );
-      this.callbacks.onTransfersChanged(list);
-    });
+    const elapsed = Date.now() - this.lastEmitTime;
+    if (elapsed >= UI_EMIT_THROTTLE_MS) {
+      this.emitImmediate();
+      return;
+    }
+    if (this.emitTimer) return;
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null;
+      this.emitImmediate();
+    }, UI_EMIT_THROTTLE_MS - elapsed);
   }
 }

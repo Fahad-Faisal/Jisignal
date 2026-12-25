@@ -5,6 +5,10 @@ import {
   type EphemeralIdentityKeys,
 } from "@/lib/security/crypto";
 import { sanitizeDeviceName } from "@/lib/security/sanitize";
+import {
+  DEFAULT_CHUNK_SIZE,
+  HIGH_THROUGHPUT_CHUNK_SIZE,
+} from "@/lib/webrtc/packet";
 import type {
   DeviceType,
   PeerInfo,
@@ -31,12 +35,17 @@ export interface IncomingConnectionRequest {
   e2eeFingerprint?: string;
 }
 
+const BULK_LANE_COUNT = 4;
+
 interface PeerEntry {
   info: PeerInfo;
   pc: RTCPeerConnection | null;
   dc: RTCDataChannel | null;
+  bulkChannels: RTCDataChannel[];
   status: PeerConnectionStatus;
   crypto: DerivedPeerSessionCrypto | null;
+  routeLabel?: string;
+  rttMs?: number;
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
@@ -51,6 +60,10 @@ export interface PeerManagerCallbacks {
       PeerInfo & {
         connectionStatus: PeerConnectionStatus;
         e2eeFingerprint?: string;
+        routeLabel?: string;
+        rttMs?: number;
+        laneCount?: number;
+        maxChunkSize?: number;
       }
     >
   ) => void;
@@ -164,6 +177,7 @@ export class WebRtcPeerManager {
     this.sendBeaconLeave();
     for (const entry of this.peers.values()) {
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+      entry.bulkChannels.forEach((ch) => ch.close());
       entry.dc?.close();
       entry.pc?.close();
     }
@@ -184,6 +198,7 @@ export class WebRtcPeerManager {
     this.sendBeaconLeave();
     for (const [peerId, entry] of this.peers.entries()) {
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+      entry.bulkChannels.forEach((ch) => ch.close());
       entry.dc?.close();
       entry.pc?.close();
       this.callbacks.onDataChannelClose(peerId);
@@ -207,6 +222,8 @@ export class WebRtcPeerManager {
         if (otherId !== peerId && this.approvedPeers.has(otherId)) {
           this.approvedPeers.delete(otherId);
           entry.crypto = null;
+          entry.bulkChannels.forEach((ch) => ch.close());
+          entry.bulkChannels = [];
           entry.dc?.close();
           entry.pc?.close();
           entry.pc = null;
@@ -233,6 +250,26 @@ export class WebRtcPeerManager {
       return entry.dc;
     }
     return null;
+  }
+
+  getBulkChannels(remotePeerId: string): RTCDataChannel[] {
+    const entry = this.peers.get(remotePeerId);
+    if (!entry) return [];
+    const openBulk = entry.bulkChannels.filter((ch) => ch.readyState === "open");
+    if (openBulk.length > 0) return openBulk;
+    if (entry.dc && entry.dc.readyState === "open") return [entry.dc];
+    return [];
+  }
+
+  getMaxChunkPayloadSize(remotePeerId: string): number {
+    const entry = this.peers.get(remotePeerId);
+    const maxMsg = entry?.pc?.sctp?.maxMessageSize;
+    if (typeof maxMsg === "number" && maxMsg > 0) {
+      if (maxMsg >= 262144) return HIGH_THROUGHPUT_CHUNK_SIZE;
+      const safe = Math.floor((maxMsg - 256) / 1024) * 1024;
+      return Math.max(DEFAULT_CHUNK_SIZE, Math.min(HIGH_THROUGHPUT_CHUNK_SIZE, safe));
+    }
+    return HIGH_THROUGHPUT_CHUNK_SIZE;
   }
 
   getPeerInfo(remotePeerId: string): PeerInfo | undefined {
@@ -308,6 +345,8 @@ export class WebRtcPeerManager {
     const entry = this.peers.get(remotePeerId);
     if (entry) {
       entry.crypto = null;
+      entry.bulkChannels.forEach((ch) => ch.close());
+      entry.bulkChannels = [];
       entry.dc?.close();
       entry.pc?.close();
       entry.pc = null;
@@ -330,6 +369,8 @@ export class WebRtcPeerManager {
         entry.reconnectTimer = null;
       }
       entry.crypto = null;
+      entry.bulkChannels.forEach((ch) => ch.close());
+      entry.bulkChannels = [];
       entry.dc?.close();
       entry.pc?.close();
       entry.pc = null;
@@ -455,6 +496,7 @@ export class WebRtcPeerManager {
           info: remote,
           pc: null,
           dc: null,
+          bulkChannels: [],
           status: "discovered",
           crypto: null,
           makingOffer: false,
@@ -475,6 +517,7 @@ export class WebRtcPeerManager {
           entry.pc?.connectionState === "connected";
         if (!isWebRtcAlive) {
           if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+          entry.bulkChannels.forEach((ch) => ch.close());
           entry.dc?.close();
           entry.pc?.close();
           this.peers.delete(peerId);
@@ -509,6 +552,8 @@ export class WebRtcPeerManager {
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
     }
+    entry.bulkChannels.forEach((ch) => ch.close());
+    entry.bulkChannels = [];
     entry.dc?.close();
     entry.pc?.close();
     entry.pendingIceCandidates = [];
@@ -520,7 +565,8 @@ export class WebRtcPeerManager {
     entry.pc = pc;
     entry.status = entry.reconnectAttempts > 0 ? "reconnecting" : "connecting";
 
-    const dc = pc.createDataChannel("lan-transfer", {
+    // Channel 0: Ordered reliable control channel
+    const dc = pc.createDataChannel("lan-control", {
       ordered: true,
       negotiated: true,
       id: 0,
@@ -528,10 +574,34 @@ export class WebRtcPeerManager {
     dc.binaryType = "arraybuffer";
     entry.dc = dc;
 
+    // Channels 1..4: Parallel unordered bulk packet lanes (eliminates SCTP HoL blocking)
+    for (let lane = 0; lane < BULK_LANE_COUNT; lane++) {
+      const bulk = pc.createDataChannel(`lan-bulk-${lane}`, {
+        ordered: false,
+        negotiated: true,
+        id: lane + 1,
+      });
+      bulk.binaryType = "arraybuffer";
+      bulk.onopen = () => {
+        this.emitPeers();
+      };
+      bulk.onmessage = (event: MessageEvent) => {
+        if (event.data instanceof ArrayBuffer) {
+          this.callbacks.onBinaryPacket(remotePeerId, event.data);
+        } else if (event.data instanceof Blob) {
+          void event.data.arrayBuffer().then((buf) => {
+            this.callbacks.onBinaryPacket(remotePeerId, buf);
+          });
+        }
+      };
+      entry.bulkChannels.push(bulk);
+    }
+
     dc.onopen = () => {
       entry.status = "connected";
       entry.reconnectAttempts = 0;
       this.emitPeers();
+      void this.refreshRouteDiagnostics(remotePeerId);
       this.callbacks.onDataChannelOpen(remotePeerId, dc);
     };
 
@@ -711,6 +781,7 @@ export class WebRtcPeerManager {
         },
         pc: null,
         dc: null,
+        bulkChannels: [],
         status: "discovered",
         crypto: null,
         makingOffer: false,
@@ -820,6 +891,8 @@ export class WebRtcPeerManager {
         this.lockedPeerId = null;
       }
       entry.crypto = null;
+      entry.bulkChannels.forEach((ch) => ch.close());
+      entry.bulkChannels = [];
       entry.dc?.close();
       entry.pc?.close();
       entry.pc = null;
@@ -925,12 +998,57 @@ export class WebRtcPeerManager {
     }
   }
 
+  private async refreshRouteDiagnostics(remotePeerId: string): Promise<void> {
+    const entry = this.peers.get(remotePeerId);
+    if (!entry?.pc) return;
+    try {
+      const stats = await entry.pc.getStats();
+      let nominatedLocalId: string | null = null;
+      let rttSeconds: number | null = null;
+
+      stats.forEach((report) => {
+        if (
+          report.type === "candidate-pair" &&
+          (report.nominated || report.state === "succeeded")
+        ) {
+          nominatedLocalId = report.localCandidateId ?? null;
+          if (typeof report.currentRoundTripTime === "number") {
+            rttSeconds = report.currentRoundTripTime;
+          }
+        }
+      });
+
+      if (nominatedLocalId) {
+        const local = stats.get(nominatedLocalId) as
+          | { candidateType?: string }
+          | undefined;
+        const cType = local?.candidateType;
+        entry.routeLabel =
+          cType === "host"
+            ? "Direct LAN"
+            : cType === "relay"
+              ? "TURN Relay"
+              : "NAT / STUN";
+      }
+      if (rttSeconds !== null) {
+        entry.rttMs = Math.max(1, Math.round(rttSeconds * 1000));
+      }
+      this.emitPeers();
+    } catch {
+      // Ignore stats failure on unsupported browsers
+    }
+  }
+
   private emitPeers(): void {
     const list = Array.from(this.peers.values())
       .map((entry) => ({
         ...entry.info,
         connectionStatus: entry.status,
         e2eeFingerprint: entry.crypto?.fingerprint,
+        routeLabel: entry.routeLabel,
+        rttMs: entry.rttMs,
+        laneCount: entry.bulkChannels.filter((c) => c.readyState === "open").length,
+        maxChunkSize: this.getMaxChunkPayloadSize(entry.info.peerId),
       }))
       .sort((a, b) => a.deviceName.localeCompare(b.deviceName));
     this.callbacks.onPeersUpdated(list);

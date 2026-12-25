@@ -23,6 +23,10 @@ import {
 export type DiscoveredPeer = PeerInfo & {
   connectionStatus: PeerConnectionStatus;
   e2eeFingerprint?: string;
+  routeLabel?: string;
+  rttMs?: number;
+  laneCount?: number;
+  maxChunkSize?: number;
 };
 
 export interface PacketFeedEvent {
@@ -72,12 +76,14 @@ export function useLanShare() {
   );
   const [packetFeed, setPacketFeed] = useState<PacketFeedEvent[]>([]);
   const [autoAccept, setAutoAcceptState] = useState<boolean>(false);
+  const [turboDtlsOnly, setTurboDtlsOnlyState] = useState<boolean>(false);
   const [signalingError, setSignalingError] = useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const pmRef = useRef<WebRtcPeerManager | null>(null);
   const engineRef = useRef<TransferEngine | null>(null);
   const packetSeqRef = useRef(0);
+  const lastFeedUiRef = useRef(0);
   const autoPairedHostRef = useRef(false);
 
   useEffect(() => {
@@ -89,22 +95,23 @@ export function useLanShare() {
       onIncomingOffer: (offer) => setIncomingOffer(offer),
       onPacketActivity: (ev) => {
         packetSeqRef.current += 1;
-        const seq = packetSeqRef.current;
+        const now = Date.now();
         if (
-          ev.totalChunks > 64 &&
           ev.crcOk &&
-          seq % 4 !== 0 &&
-          ev.chunkIndex !== ev.totalChunks - 1
+          ev.chunkIndex !== ev.totalChunks - 1 &&
+          now - lastFeedUiRef.current < 120
         ) {
           return;
         }
+        lastFeedUiRef.current = now;
+        const seq = packetSeqRef.current;
         setPacketFeed((prev) => {
           const entry: PacketFeedEvent = {
             id: `${seq}-${ev.chunkIndex}`,
             ...ev,
-            ts: Date.now(),
+            ts: now,
           };
-          return [entry, ...prev].slice(0, 20);
+          return [entry, ...prev].slice(0, 16);
         });
       },
     });
@@ -214,6 +221,11 @@ export function useLanShare() {
   const setAutoAccept = useCallback((enabled: boolean) => {
     setAutoAcceptState(enabled);
     engineRef.current?.setAutoAccept(enabled);
+  }, []);
+
+  const setTurboDtlsOnly = useCallback((enabled: boolean) => {
+    setTurboDtlsOnlyState(enabled);
+    engineRef.current?.setTurboDtlsOnly(enabled);
   }, []);
 
   const requestConnect = useCallback(
@@ -340,6 +352,8 @@ export function useLanShare() {
     packetFeed,
     autoAccept,
     setAutoAccept,
+    turboDtlsOnly,
+    setTurboDtlsOnly,
     signalingError,
     noticeMessage,
     clearNotice,

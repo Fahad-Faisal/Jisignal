@@ -7,8 +7,11 @@ import {
   encodePacket,
   getMissingChunkIndices,
   getTransferTagString,
+  HIGH_THROUGHPUT_CHUNK_SIZE,
   isChunkInRanges,
   mergeChunkIntoRanges,
+  PACKET_FLAG_ENCRYPTED,
+  PACKET_FLAG_SKIP_CRC,
   PACKET_HEADER_SIZE,
   PacketType,
 } from "./packet.ts";
@@ -73,4 +76,26 @@ test("range compression, merging, lookup, and missing chunk calculation", () => 
 
   const missing = getMissingChunkIndices(12, ranges);
   assert.deepEqual(missing, [7, 8, 10, 11]);
+});
+
+test("240 KB packet with PACKET_FLAG_SKIP_CRC encodes and decodes without CRC overhead", () => {
+  const payload = new Uint8Array(HIGH_THROUGHPUT_CHUNK_SIZE);
+  payload[0] = 0xab;
+  payload[payload.length - 1] = 0xcd;
+
+  const encoded = encodePacket({
+    type: PacketType.CHUNK,
+    transferId: "fast-transfer-1",
+    chunkIndex: 1024,
+    payload,
+    flags: PACKET_FLAG_ENCRYPTED | PACKET_FLAG_SKIP_CRC,
+  });
+
+  const decoded = decodePacket(encoded);
+  assert.ok(decoded);
+  assert.equal(decoded.crc32, 0);
+  assert.equal(decoded.crcValid, true);
+  assert.equal(decoded.payload.byteLength, HIGH_THROUGHPUT_CHUNK_SIZE);
+  assert.equal(decoded.payload[0], 0xab);
+  assert.equal(decoded.payload[decoded.payload.length - 1], 0xcd);
 });
